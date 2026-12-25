@@ -45,11 +45,37 @@ function campaign(a: LeadAttribution | undefined) {
   const utm = [a.utmSource, a.utmMedium, a.utmCampaign, a.utmTerm, a.utmContent]
     .filter(Boolean)
     .join(" / ");
-  const ids = (["gclid", "gbraid", "wbraid", "fbclid", "msclkid"] as const)
+  const ids = (["gclid", "gbraid", "wbraid", "fbclid", "msclkid", "campaignId", "gadCampaignId", "adId"] as const)
     .filter((k) => a[k])
     .map((k) => `${k} ${a[k]}`);
   // No tags is not "direct" or "organic": the detected source says that.
   return [utm, ...ids].filter(Boolean).join(" · ") || "—";
+}
+
+/**
+ * Google Ads click data, one fixed row per parameter (Kalsow request, 23 dec
+ * 2026: "include these fields in every inquiry notification sent to our
+ * Hub"). Every row is always present, "—" when the visit did not carry it, and
+ * the labels are the raw parameter names, so the Hub (or whoever parses the
+ * email) finds the same keys in every lead. Values are the first tagged entry
+ * of the session, kept across navigation (lib/contact/attribution.ts).
+ */
+function adsRows(a: LeadAttribution | undefined): [string, string][] {
+  const v = (x?: string) => x || "—";
+  return [
+    ["gclid", v(a?.gclid)],
+    ["gbraid", v(a?.gbraid)],
+    ["wbraid", v(a?.wbraid)],
+    ["utm_source", v(a?.utmSource)],
+    ["utm_medium", v(a?.utmMedium)],
+    ["utm_campaign", v(a?.utmCampaign)],
+    ["utm_term", v(a?.utmTerm)],
+    ["utm_content", v(a?.utmContent)],
+    ["campaign_id", v(a?.campaignId)],
+    ["gad_campaignid", v(a?.gadCampaignId)],
+    ["ad_id", v(a?.adId)],
+    ["landing_url", v(a?.landingUrl)],
+  ];
 }
 
 export async function POST(request: Request) {
@@ -132,6 +158,7 @@ export async function POST(request: Request) {
     ["Detection evidence", detected.evidence],
     ["Lead source (declared by patient)", declared],
   ];
+  const trackingRows = adsRows(attribution);
   const rowsHtml = (list: [string, string][], style = "") =>
     [
       `<table cellpadding='6' style="font-family:Arial,sans-serif;font-size:14px${style}">`,
@@ -148,8 +175,24 @@ export async function POST(request: Request) {
     `<h2 style="font-family:Georgia,serif">${escapeHtml(consultType)} request</h2>`,
     rowsHtml(rows),
     message ? `<p style="font-family:Arial,sans-serif;font-size:14px;white-space:pre-wrap">${escapeHtml(message)}</p>` : "",
+    `<h3 style="font-family:Arial,sans-serif;font-size:13px;letter-spacing:1px;text-transform:uppercase;color:#666;margin:20px 0 4px">Google Ads tracking</h3>`,
+    rowsHtml(trackingRows, ";word-break:break-all"),
     `<p style="color:#888;font-size:12px">Sent from ${siteConfig.meta.url}${source}</p>`,
   ].join("");
+
+  // Plain-text part: same data as "key: value" lines, easy to parse.
+  const text = [
+    ...sourceRows.map(([l, val]) => `${l}: ${val}`),
+    "",
+    `${consultType} request`,
+    ...rows.map(([l, val]) => `${l}: ${val}`),
+    ...(message ? ["", message] : []),
+    "",
+    "GOOGLE ADS TRACKING",
+    ...trackingRows.map(([l, val]) => `${l}: ${val}`),
+    "",
+    `Sent from ${siteConfig.meta.url}${source}`,
+  ].join("\n");
 
   try {
     const res = await fetch("https://api.resend.com/emails", {
@@ -164,6 +207,7 @@ export async function POST(request: Request) {
         reply_to: email,
         subject: `${suspect ? "[Possible spam] " : ""}${consultType}: ${name}`,
         html,
+        text,
       }),
     });
 

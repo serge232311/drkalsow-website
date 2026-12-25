@@ -27,8 +27,16 @@ export type LeadAttribution = {
   wbraid?: string;
   fbclid?: string;
   msclkid?: string;
+  /** Google Ads: `campaign_id` (Tracking Template de Terra, `{campaignid}`). */
+  campaignId?: string;
+  /** Google Ads: `gad_campaignid` (lo agrega Google solo con auto-tagging). */
+  gadCampaignId?: string;
+  /** Google Ads: `ad_id` (Tracking Template, `{creative}`). */
+  adId?: string;
   /** Path + solo los parámetros de campaña de la primera página de la sesión. */
   landingPage?: string;
+  /** URL original de entrada completa (origin + path + solo parámetros de campaña). */
+  landingUrl?: string;
   /** Origin del referrer externo. */
   referrer?: string;
   /** Página del sitio desde la que se envía el form (sin query). */
@@ -47,11 +55,15 @@ export const ATTRIBUTION_PARAMS: readonly [string, keyof LeadAttribution][] = [
   ["wbraid", "wbraid"],
   ["fbclid", "fbclid"],
   ["msclkid", "msclkid"],
+  ["campaign_id", "campaignId"],
+  ["gad_campaignid", "gadCampaignId"],
+  ["ad_id", "adId"],
 ];
 
 const ATTRIBUTION_KEYS = [
   ...ATTRIBUTION_PARAMS.map(([, key]) => key),
   "landingPage",
+  "landingUrl",
   "referrer",
   "page",
 ] as const;
@@ -68,6 +80,17 @@ export function minimizePath(value: string): string {
     }
     const query = kept.toString();
     return url.pathname + (query ? `?${query}` : "");
+  } catch {
+    return "";
+  }
+}
+
+/** URL absoluta http(s) con solo los parámetros de campaña. "" si no es válida. */
+export function minimizeUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+    return url.origin + minimizePath(url.pathname + url.search);
   } catch {
     return "";
   }
@@ -113,9 +136,12 @@ export function sanitizeAttribution(input: unknown): LeadAttribution | undefined
   for (const key of ATTRIBUTION_KEYS) {
     const v = raw[key];
     if (typeof v !== "string" || !v.trim()) continue;
-    let clean = oneLine(v).slice(0, 300);
+    // Las URLs de entrada llevan gclid + UTMs + IDs: más largas que un campo suelto.
+    const max = key === "landingPage" || key === "landingUrl" ? 1500 : 300;
+    let clean = oneLine(v).slice(0, max);
     if (key === "page") clean = minimizePath(clean).split("?")[0];
     else if (key === "landingPage") clean = minimizePath(clean);
+    else if (key === "landingUrl") clean = minimizeUrl(clean);
     else if (key === "referrer") {
       clean = minimizeReferrer(clean);
       if (isInternalOrigin(clean)) clean = "";
@@ -128,11 +154,43 @@ export function sanitizeAttribution(input: unknown): LeadAttribution | undefined
 /* ---------- Navegador ---------- */
 
 const KEY = "drkalsow:attribution";
+/**
+ * Copia en cookie propia (pedido de Kalsow, 23 dic 2026: conservar gclid /
+ * UTMs durante toda la navegación). sessionStorage es por pestaña: una
+ * landing abierta en otra pestaña (Cmd+clic) arrancaba sin atribución. La
+ * cookie cubre eso y una vuelta posterior dentro de la ventana de 90 días de
+ * un gclid. Host-only, Lax, nunca la lee un tercero ni se manda a tags.
+ */
+const COOKIE = "drk_attr";
+const COOKIE_MAX_AGE = 60 * 60 * 24 * 90;
+
+function readCookie(): string | null {
+  const hit = document.cookie.split("; ").find((c) => c.startsWith(`${COOKIE}=`));
+  if (!hit) return null;
+  try {
+    return decodeURIComponent(hit.slice(COOKIE.length + 1));
+  } catch {
+    return null;
+  }
+}
+
+function writeCookie(value: string) {
+  const secure = window.location.protocol === "https:" ? "; Secure" : "";
+  document.cookie = `${COOKIE}=${encodeURIComponent(value)}; Max-Age=${COOKIE_MAX_AGE}; Path=/; SameSite=Lax${secure}`;
+}
 
 function read(): LeadAttribution | null {
+  let raw: string | null = null;
   try {
-    const raw = sessionStorage.getItem(KEY);
-    return raw ? (JSON.parse(raw) as LeadAttribution) : null;
+    raw = sessionStorage.getItem(KEY);
+  } catch {
+    // storage bloqueado: queda la cookie
+  }
+  raw = raw || readCookie();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as LeadAttribution) : null;
   } catch {
     return null;
   }
@@ -152,6 +210,7 @@ export function captureAttribution() {
   // separa "direct" de "unknown" en classifySource.
   const data: LeadAttribution = {
     landingPage: minimizePath(url.pathname + url.search),
+    landingUrl: minimizeUrl(url.href),
   };
   for (const [param, key] of ATTRIBUTION_PARAMS) {
     const v = url.searchParams.get(param);
@@ -161,10 +220,16 @@ export function captureAttribution() {
   if (referrer && referrer !== window.location.origin && !isInternalOrigin(referrer)) {
     data.referrer = referrer;
   }
+  const json = JSON.stringify(data);
   try {
-    sessionStorage.setItem(KEY, JSON.stringify(data));
+    sessionStorage.setItem(KEY, json);
   } catch {
-    // Modo privado / storage bloqueado: se manda sin atribución guardada.
+    // Modo privado / storage bloqueado: queda la cookie.
+  }
+  try {
+    writeCookie(json);
+  } catch {
+    // Cookies bloqueadas: queda sessionStorage (o nada, y el servidor dice "unknown").
   }
 }
 
